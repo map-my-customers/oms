@@ -49,6 +49,11 @@ jobs:
               exit 1
             fi
           done
+          # It also exits 0 when a file fails to download mid-scan. Reading the range first downloads every file, or fails here.
+          if ! git log -p --format= "$BASE..$HEAD" >/dev/null; then
+            echo "::error::git could not read every commit in the pull request, so the scan can't run. Re-run the job."
+            exit 1
+          fi
           report="$RUNNER_TEMP/gitleaks.json"
           # Steps run under bash -e: without the ||, a finding would end the step before the report is read.
           status=0
