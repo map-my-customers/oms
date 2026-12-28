@@ -1,0 +1,75 @@
+name: gitleaks
+
+# A repository ruleset requires the "Scan for secrets" check on the default branch.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan for secrets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # The range needs the base commit; blob:none fetches only the file versions the scan reads.
+          fetch-depth: 0
+          filter: blob:none
+
+      # The binary, not gitleaks/gitleaks-action: the action needs a paid licence in an organization.
+      - name: Install gitleaks
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tgz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+
+      # git log shows a merge commit without a diff, so a secret added while resolving a conflict isn't caught.
+      - name: Scan the pull request's commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          # Overrides any .gitleaks.toml in the repo, so a pull request can't change the rules. It can still mark a finding with gitleaks:allow or .gitleaksignore; both show in its diff.
+          GITLEAKS_CONFIG_TOML: |
+            [extend]
+            useDefault = true
+        run: |
+          set -uo pipefail
+          # gitleaks reports "no leaks" when git can't read the range, so check both ends first.
+          for sha in "$BASE" "$HEAD"; do
+            if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+              echo "::error::Commit $sha is not in the checkout, so the scan can't run."
+              exit 1
+            fi
+          done
+          report="$RUNNER_TEMP/gitleaks.json"
+          # Steps run under bash -e: without the ||, a finding would end the step before the report is read.
+          status=0
+          "$RUNNER_TEMP/gitleaks" git --log-opts="$BASE..$HEAD" \
+            --redact --no-banner --report-format json --report-path "$report" || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "No secrets in the commits this pull request adds."
+            exit 0
+          fi
+          if [ ! -s "$report" ] || [ "$(jq length "$report")" -eq 0 ]; then
+            echo "::error::gitleaks failed without reporting a finding (exit $status). See the log above."
+            exit "$status"
+          fi
+          jq -r '.[] | "::error file=\(.File),line=\(.StartLine),title=Possible secret (\(.RuleID))::Added in commit \(.Commit[0:7]). If it is real, remove it from the branch history and rotate it. If it is a test value or public by design, end the line with a gitleaks:allow comment."' "$report"
+          {
+            echo "### gitleaks found $(jq length "$report") possible secret(s)"
+            echo
+            echo "| File | Line | Rule | Commit | Fingerprint for .gitleaksignore |"
+            echo "| --- | --- | --- | --- | --- |"
+            jq -r '.[] | "| `\(.File)` | \(.StartLine) | \(.RuleID) | \(.Commit[0:7]) | `\(.Fingerprint)` |"' "$report"
+            echo
+            echo "A real secret must be removed from the branch's history and rotated: deleting it in a later commit leaves it in git. For a test value or a public key, add a \`gitleaks:allow\` comment at the end of the line."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
