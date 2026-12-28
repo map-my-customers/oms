@@ -31,12 +31,11 @@ jobs:
           echo "$SHA256  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
 
-      # git log shows a merge commit without a diff, so a secret added while resolving a conflict isn't caught.
       - name: Scan the pull request's commits
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-          # Overrides any .gitleaks.toml in the repo, so a pull request can't change the rules. It can still mark a finding with gitleaks:allow or .gitleaksignore; both show in its diff.
+          # Overrides any .gitleaks.toml in the repo, so a pull request can't change the rules there. It can still edit this file, or mark a finding with gitleaks:allow or .gitleaksignore; all of these show in its diff.
           GITLEAKS_CONFIG_TOML: |
             [extend]
             useDefault = true
@@ -49,15 +48,17 @@ jobs:
               exit 1
             fi
           done
-          # It also exits 0 when a file fails to download mid-scan. Reading the range first downloads every file, or fails here.
-          if ! git log -p --format= "$BASE..$HEAD" >/dev/null; then
+          # The checkout is a partial clone, so gitleaks downloads files as it reads them, and it also exits 0 if a download fails.
+          # Reading the same diffs first downloads every file the scan needs, or fails here.
+          # --text includes files git treats as binary; --remerge-diff includes what a merge commit adds.
+          if ! git log -p --text --remerge-diff --format= "$BASE..$HEAD" >/dev/null; then
             echo "::error::git could not read every commit in the pull request, so the scan can't run. Re-run the job."
             exit 1
           fi
           report="$RUNNER_TEMP/gitleaks.json"
           # Steps run under bash -e: without the ||, a finding would end the step before the report is read.
           status=0
-          "$RUNNER_TEMP/gitleaks" git --log-opts="$BASE..$HEAD" \
+          "$RUNNER_TEMP/gitleaks" git --log-opts="--text --remerge-diff $BASE..$HEAD" \
             --redact --no-banner --report-format json --report-path "$report" || status=$?
           if [ "$status" -eq 0 ]; then
             echo "No secrets in the commits this pull request adds."
