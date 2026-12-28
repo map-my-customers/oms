@@ -15,9 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          # The range needs the base commit; blob:none fetches only the file versions the scan reads.
+          # The range needs the base commit. Don't add filter: blob:none: --remerge-diff can fail in a partial clone.
           fetch-depth: 0
-          filter: blob:none
 
       # The binary, not gitleaks/gitleaks-action: the action needs a paid licence in an organization.
       - name: Install gitleaks
@@ -48,11 +47,17 @@ jobs:
               exit 1
             fi
           done
-          # The checkout is a partial clone, so gitleaks downloads files as it reads them, and it also exits 0 if a download fails.
-          # Reading the same diffs first downloads every file the scan needs, or fails here.
+          # It also exits 0 when git fails partway, so check that git can read the same diffs first.
           # --text includes files git treats as binary; --remerge-diff includes what a merge commit adds.
-          if ! git log -p --text --remerge-diff --format= "$BASE..$HEAD" >/dev/null; then
+          warnings="$RUNNER_TEMP/git-warnings.txt"
+          if ! git log -p --text --remerge-diff --format= "$BASE..$HEAD" 2>"$warnings" >/dev/null; then
+            cat "$warnings"
             echo "::error::git could not read every commit in the pull request, so the scan can't run. Re-run the job."
+            exit 1
+          fi
+          # A git warning makes gitleaks stop early and still exit 0. These are the only ones it ignores.
+          if grep -vE 'rename detection was skipped|you may want to set your diff\.renameLimit|Auto packing the repository in background|See "git help gc"' "$warnings"; then
+            echo "::error::git printed the warnings above, and they stop the scan early. Fix their cause, often a bad line in .gitattributes, then push again."
             exit 1
           fi
           report="$RUNNER_TEMP/gitleaks.json"
